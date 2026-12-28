@@ -919,10 +919,8 @@ export const getFilters = (options: QueryBuilderOptions, flags: { millisecondTim
     }
 
     if (filter.mapKey && type.startsWith('Map')) {
-      column += `['${filter.mapKey}']`;
-      // Extract the value type from Map(KeyType, ValueType)
-      const valueType = type.match(/Map\(\s*.+\s*,\s*(.+)\s*\)/)?.[1]?.trim() || 'String';
-      type = valueType;
+      column += `['${escapeCHStringLiteral(filter.mapKey)}']`;
+      type = getMapValueType(type, 'String');
     } else if (filter.mapKey && type.startsWith('JSON')) {
       // JSON path extraction returns Dynamic, which ClickHouse's `IN` / `NOT IN` reject
       // with ILLEGAL_TYPE_OF_ARGUMENT. buildJSONPathAccess casts to Nullable(String) so
@@ -1027,6 +1025,9 @@ export const getFilters = (options: QueryBuilderOptions, flags: { millisecondTim
 
   return concatQueryParts(builtFilters);
 };
+
+export const getMapValueType = (type = '', fallback = type): string =>
+  type.match(/^Map\(\s*.+\s*,\s*(.+)\s*\)/)?.[1]?.trim() || fallback;
 
 /**
  * Resolves the column name and type a filter applies to, preferring the hinted column when one is mapped.

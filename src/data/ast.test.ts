@@ -26,6 +26,15 @@ describe('ast', () => {
       expect(toSql.statement(stm)).toEqual('SELECT (count (*) )  FROM foo');
     });
 
+    it('strips the SETTINGS clause after a quoted settings key and value', () => {
+      const stm = sqlToStatement("SELECT foo FROM t WHERE attrs['settings'] = 'SETTINGS' SETTINGS max_threads = 1");
+      expect(stm.type === 'select' && stm.where).toMatchObject({
+        type: 'binary',
+        left: { type: 'arrayIndex', index: { type: 'string', value: 'settings' } },
+        right: { type: 'string', value: 'SETTINGS' },
+      });
+    });
+
     it('keeps names that contain the default or settings keywords', () => {
       const stm = sqlToStatement('SELECT is_default FROM user_settings WHERE enabled = 1');
       expect(toSql.statement(stm)).toEqual('SELECT is_default  FROM user_settings   WHERE (enabled = (1))');

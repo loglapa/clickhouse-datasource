@@ -31,7 +31,7 @@ import useUniqueMapKeys from 'hooks/useUniqueMapKeys';
 import useUniqueJSONPaths from 'hooks/useUniqueJSONPaths';
 import { getFilterOperatorsByType } from './filterOperatorOptions';
 import { DurationFilterInput } from './DurationFilterInput';
-import { getFilters, isPlainStringValue } from 'data/sqlGenerator';
+import { getFilters, getMapValueType, isPlainStringValue } from 'data/sqlGenerator';
 
 const boolValues: Array<SelectableValue<boolean>> = [
   { value: true, label: 'True' },
@@ -597,7 +597,9 @@ export const FilterEditor = (props: {
       <Combobox
         value={filter.operator}
         width={40}
-        options={toComboboxOptions(getFilterOperatorsByType(filter.type, isJSONType))}
+        options={toComboboxOptions(
+          getFilterOperatorsByType(utils.isDateFilter(filter) ? getMapValueType(filterType) : filterType, isJSONType)
+        )}
         onChange={(option) => option && onFilterOperatorChange(option.value)}
       />
       <FilterValueEditor

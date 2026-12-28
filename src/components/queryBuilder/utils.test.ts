@@ -699,14 +699,14 @@ describe('getQueryOptionsFromSql', () => {
     expect(typeof builderOptions).not.toBe('string');
   });
 
-  it('reads the millisecond logs range filter back as a Grafana time range filter', () => {
+  it('preserves a millisecond Logs range on a scalar column', () => {
     const sql =
-      'SELECT Body FROM "db"."logs" WHERE ( Timestamp >= $__fromTime_ms AND Timestamp < $__toTime_ms + INTERVAL 1 MILLISECOND )';
-    const options = getQueryOptionsFromSql(sql);
-    expect(typeof options).not.toBe('string');
-    expect((options as QueryBuilderOptions).filters).toEqual([
-      { key: 'Timestamp', operator: FilterOperator.WithInGrafanaTimeRange, type: 'datetime' },
+      'SELECT Body as "body" FROM "db"."logs" WHERE ( Timestamp >= $__fromTime_ms AND Timestamp < $__toTime_ms + INTERVAL 1 MILLISECOND )';
+    const options = getQueryOptionsFromSql(sql, QueryType.Logs);
+    expect(options.filters).toEqual([
+      { key: 'Timestamp', operator: FilterOperator.WithInGrafanaTimeRange, type: 'DateTime64(3)' },
     ]);
+    expect(generateSql(options)).toBe(sql);
   });
 
   describe('letter case of names, which ClickHouse compares exactly', () => {
@@ -770,6 +770,218 @@ describe('getQueryOptionsFromSql', () => {
         ['TraceId', FilterOperator.IsNull, undefined],
         ['ServiceName', FilterOperator.Equals, 'cart'],
       ]);
+    });
+  });
+
+  describe('filter SQL round trips', () => {
+    const prefix = 'SELECT a FROM "db"."t" WHERE ';
+    const a = { key: 'a', operator: FilterOperator.Equals, type: 'string', value: 'x' };
+    const b = { key: 'b', operator: FilterOperator.Equals, type: 'string', value: 'y' };
+    const c = { key: 'c', operator: FilterOperator.Equals, type: 'string', value: 'z' };
+
+    it.each([
+      ["( a = 'x' ) OR ( b = 'y' ) AND ( c = 'z' )", [a, { ...b, condition: 'OR' }, { ...c, condition: 'AND' }]],
+      [
+        "( a = 'x' ) OR ( b = 'y' ) AND ( c NOT IN ('p', 'q') )",
+        [a, { ...b, condition: 'OR' }, { ...c, condition: 'AND', operator: FilterOperator.NotIn, value: ['p', 'q'] }],
+      ],
+      [
+        "( attrs['service.name'] = 'cart' )",
+        [
+          {
+            key: 'attrs',
+            mapKey: 'service.name',
+            operator: FilterOperator.Equals,
+            type: 'Map(String, String)',
+            value: 'cart',
+          },
+        ],
+      ],
+      [
+        "( a = 'x' ) AND ( NOT ( b LIKE '%y%' ) ) OR ( attrs['service.name'] IN ('cart') ) AND ( c IS NOT NULL )",
+        [
+          a,
+          { ...b, condition: 'AND', operator: FilterOperator.NotLike },
+          {
+            condition: 'OR',
+            key: 'attrs',
+            mapKey: 'service.name',
+            operator: FilterOperator.In,
+            type: 'Map(String, String)',
+            value: ['cart'],
+          },
+          { condition: 'AND', key: 'c', operator: FilterOperator.IsNotNull, type: 'string' },
+        ],
+      ],
+      [
+        "( Attrs['retries'] >= 2 ) OR ( NOT ( b ILIKE '%y%' ) )",
+        [
+          {
+            key: 'Attrs',
+            mapKey: 'retries',
+            operator: FilterOperator.GreaterThanOrEqual,
+            type: 'Map(String, Int64)',
+            value: 2,
+          },
+          { ...b, condition: 'OR', operator: FilterOperator.NotILike },
+        ],
+      ],
+    ])('preserves the filters and regenerates %s', (where, filters) => {
+      const sql = prefix + where;
+      const options = getQueryOptionsFromSql(sql, QueryType.Table);
+      expect(options.filters).toEqual(filters);
+      expect(generateSql(options)).toBe(sql);
+    });
+
+    it('preserves grouping that follows SQL precedence', () => {
+      const options = getQueryOptionsFromSql(prefix + "a = 'x' OR (b = 'y' AND c = 'z')", QueryType.Table);
+      expect(generateSql(options)).toBe(prefix + "( a = 'x' ) OR ( b = 'y' ) AND ( c = 'z' )");
+    });
+
+    it('rejects grouping that a flat filter list would change', () => {
+      expect(() => getQueryOptionsFromSql(prefix + "(a = 'x' OR b = 'y') AND c = 'z'", QueryType.Table)).toThrow(
+        'The query builder cannot represent an OR group within an AND filter.'
+      );
+    });
+
+    it('keeps NOT scoped to the first predicate', () => {
+      const options = getQueryOptionsFromSql(prefix + "NOT (a = 'x') AND b ILIKE '%y%'", QueryType.Table);
+      expect(options.filters).toEqual([
+        { ...a, operator: FilterOperator.NotEquals },
+        { ...b, condition: 'AND', operator: FilterOperator.ILike },
+      ]);
+      expect(generateSql(options)).toBe(prefix + "( a != 'x' ) AND ( b ILIKE '%y%' )");
+    });
+
+    it('rejects negated groups that the builder cannot represent', () => {
+      expect(() => getQueryOptionsFromSql(prefix + "NOT (a = 'x' AND b = 'y')", QueryType.Table)).toThrow(
+        'The query builder cannot represent this negated filter.'
+      );
+    });
+
+    it('keeps a negated dashboard range scoped to its bounds', () => {
+      const sql = prefix + "( NOT ( ts >= $__fromTime AND ts <= $__toTime ) ) OR ( b ILIKE '%y%' )";
+      expect(generateSql(getQueryOptionsFromSql(sql, QueryType.Table))).toBe(sql);
+    });
+
+    it('preserves a fractional Map value', () => {
+      const sql = prefix + "( attrs['ratio'] >= 1.5 )";
+      const options = getQueryOptionsFromSql(sql, QueryType.Table);
+      expect(options.filters).toEqual([
+        {
+          key: 'attrs',
+          mapKey: 'ratio',
+          operator: FilterOperator.GreaterThanOrEqual,
+          type: 'Map(String, Float64)',
+          value: 1.5,
+        },
+      ]);
+      expect(generateSql(options)).toBe(sql);
+    });
+
+    it.each([
+      ["( attrs['when'] >= $__fromTime AND attrs['when'] <= $__toTime )", FilterOperator.WithInGrafanaTimeRange],
+      [
+        "( NOT ( attrs['when'] >= $__fromTime AND attrs['when'] <= $__toTime ) )",
+        FilterOperator.OutsideGrafanaTimeRange,
+      ],
+    ])('preserves the dashboard time range %s', (where, operator) => {
+      const sql = prefix + where;
+      const options = getQueryOptionsFromSql(sql, QueryType.Table);
+      expect(options.filters).toEqual([{ key: 'attrs', mapKey: 'when', operator, type: 'Map(String, DateTime)' }]);
+      expect(generateSql(options)).toBe(sql);
+    });
+
+    it('preserves the condition before ungrouped dashboard bounds', () => {
+      const options = getQueryOptionsFromSql(
+        prefix + "a = 'x' AND attrs['when'] >= $__fromTime AND attrs['when'] <= $__toTime",
+        QueryType.Table
+      );
+      expect(generateSql(options)).toBe(
+        prefix + "( a = 'x' ) AND ( attrs['when'] >= $__fromTime AND attrs['when'] <= $__toTime )"
+      );
+    });
+
+    it.each([
+      [FilterOperator.WithInGrafanaTimeRange, ''],
+      [FilterOperator.OutsideGrafanaTimeRange, 'NOT'],
+    ])('preserves a millisecond Logs range on a Map with %s', (operator, not) => {
+      const bounds = "times['when'] >= $__fromTime_ms AND times['when'] < $__toTime_ms + INTERVAL 1 MILLISECOND";
+      const sql = prefix + (not ? `( NOT ( ${bounds} ) )` : `( ${bounds} )`);
+      const options = getQueryOptionsFromSql(sql, QueryType.Logs);
+      expect(options.filters).toEqual([{ key: 'times', mapKey: 'when', operator, type: 'Map(String, DateTime64(3))' }]);
+      expect(generateSql(options)).toBe(sql);
+    });
+
+    it.each([
+      [FilterOperator.GreaterThanOrEqual, '$__fromTime', 'GRAFANA_START_TIME'],
+      [FilterOperator.LessThan, '$__toTime', 'GRAFANA_END_TIME'],
+      [FilterOperator.NotEquals, '$__toTime', 'GRAFANA_END_TIME'],
+    ])('preserves a standalone dashboard value with %s %s', (operator, macro, value) => {
+      const sql = prefix + `( a = 'x' ) OR ( times['when'] ${operator} ${macro} )`;
+      const options = getQueryOptionsFromSql(sql, QueryType.Logs);
+      expect(options.filters).toEqual([
+        a,
+        { condition: 'OR', key: 'times', mapKey: 'when', operator, type: 'Map(String, DateTime)', value },
+      ]);
+      expect(generateSql(options)).toBe(sql);
+    });
+
+    it('keeps standalone dashboard comparisons on different Map keys separate', () => {
+      const sql = prefix + "( times['start'] >= $__fromTime ) AND ( times['end'] <= $__toTime )";
+      const options = getQueryOptionsFromSql(sql, QueryType.Table);
+      expect(options.filters?.map((filter) => filter.operator)).toEqual([
+        FilterOperator.GreaterThanOrEqual,
+        FilterOperator.LessThanOrEqual,
+      ]);
+      expect(generateSql(options)).toBe(sql);
+    });
+
+    it('rejects millisecond dashboard bounds on different Map keys', () => {
+      expect(() =>
+        getQueryOptionsFromSql(
+          prefix + "times['start'] >= $__fromTime_ms AND times['end'] < $__toTime_ms + INTERVAL 1 MILLISECOND",
+          QueryType.Logs
+        )
+      ).toThrow('The query builder needs matching bounds to represent a dashboard time range.');
+    });
+
+    it.each(['settings', "team's SETTINGS"])('preserves a quoted Map key containing %s', (mapKey) => {
+      const literal = mapKey.replace("'", "\\'");
+      const sql = prefix + `( attrs['${literal}'] = 'cart' )`;
+      const options = getQueryOptionsFromSql(sql, QueryType.Table);
+      expect(options.filters?.[0].mapKey).toBe(mapKey);
+      expect(generateSql(options)).toBe(sql);
+    });
+
+    it('escapes an apostrophe in a decoded Map key and reads the generated SQL back', () => {
+      const options = getQueryOptionsFromSql(prefix + "attrs['team''s'] = 'cart'", QueryType.Table);
+      expect(options.filters?.[0].mapKey).toBe("team's");
+      const generated = generateSql(options);
+      expect(generated).toBe(prefix + String.raw`( attrs['team\'s'] = 'cart' )`);
+      expect(getQueryOptionsFromSql(generated, QueryType.Table).filters).toEqual(options.filters);
+    });
+
+    it('reads a backslash in a generated Map key as one character', () => {
+      const sql = prefix + "( attrs['paths\\\\app'] = 'cart' )";
+      const options = getQueryOptionsFromSql(sql, QueryType.Table);
+      expect(options.filters?.[0].mapKey).toBe('paths\\app');
+      expect(generateSql(options)).toBe(sql);
+    });
+
+    it('preserves UTF-8 escapes and rejects Map keys the builder cannot encode', () => {
+      const options = getQueryOptionsFromSql(prefix + "attrs['caf\\xC3\\xA9'] = 'cart'", QueryType.Table);
+      expect(generateSql(options)).toBe(prefix + "( attrs['café'] = 'cart' )");
+      expect(() => getQueryOptionsFromSql(prefix + "attrs['\\xFF'] = 'cart'", QueryType.Table)).toThrow(
+        'The query builder cannot represent a Map key with non-UTF-8 bytes.'
+      );
+    });
+
+    it('restores multiple Grafana variables anywhere in a Map key', () => {
+      const sql = prefix + "( attrs['service.${env}.${region}'] = 'cart' )";
+      const options = getQueryOptionsFromSql(sql, QueryType.Table);
+      expect(options.filters?.[0].mapKey).toBe('service.${env}.${region}');
+      expect(generateSql(options)).toBe(sql);
     });
   });
 

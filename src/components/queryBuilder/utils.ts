@@ -1,13 +1,12 @@
 import {
   astVisitor,
   Expr,
-  ExprBinary,
   ExprCall,
   ExprInteger,
   ExprList,
+  ExprNumeric,
   ExprRef,
   ExprString,
-  ExprUnary,
   FromTable,
   SelectedColumn,
 } from 'pgsql-ast-parser';
@@ -32,7 +31,7 @@ import {
   QueryType,
 } from 'types/queryBuilder';
 import { sqlToStatement } from 'data/ast';
-import { getColumnByHint, logColumnHintsToAlias } from 'data/sqlGenerator';
+import { getColumnByHint, getMapValueType, logColumnHintsToAlias } from 'data/sqlGenerator';
 import { Datasource } from 'data/CHDatasource';
 import { tryApplyColumnHints } from 'data/utils';
 
@@ -70,12 +69,12 @@ export const isNumberFilter = (filter: Filter): filter is NumberFilter => {
 };
 export const isDateFilterWithOutValue = (filter: Filter): filter is DateFilterWithoutValue => {
   return (
-    isDateType(filter.type) &&
+    isDateFilter(filter) &&
     [FilterOperator.WithInGrafanaTimeRange, FilterOperator.OutsideGrafanaTimeRange].includes(filter.operator)
   );
 };
 export const isDateFilter = (filter: Filter): filter is DateFilter => {
-  return isDateType(filter.type);
+  return isDateType(getMapValueType(filter.type));
 };
 export const isStringFilter = (filter: Filter): filter is StringFilter => {
   return isStringType(filter.type) && ![FilterOperator.In, FilterOperator.NotIn].includes(filter.operator);
@@ -180,27 +179,117 @@ export function getQueryOptionsFromSql(
 function getFiltersFromAst(expr: Expr, timeField: string): Filter[] {
   const filters: Filter[] = [];
   let i = 0;
-  let notFlag = false;
+  const setCondition = (condition: 'AND' | 'OR') => {
+    if (i > 0) {
+      filters[i] = { ...filters[i], condition };
+    }
+  };
+  const addRange = (range: NonNullable<ReturnType<typeof getDashboardRange>>, negated = false) => {
+    filters[i] = {
+      ...filters[i],
+      ...range,
+      operator: negated ? FilterOperator.OutsideGrafanaTimeRange : FilterOperator.WithInGrafanaTimeRange,
+    } as Filter;
+    i++;
+  };
   const visitor = astVisitor((map) => ({
     expr: (e) => {
       switch (e?.type) {
         case 'binary':
-          notFlag = getBinaryFilter(e, filters, i, notFlag);
-          map.super().expr(e);
+          if (e.op === 'AND') {
+            // The builder emits a flat list, so AND binds more tightly than OR.
+            const operands: Expr[] = [];
+            collectConjuncts(e, operands);
+            for (let j = 0; j < operands.length; j++) {
+              const operand = operands[j];
+              if (operand.type === 'binary' && operand.op === 'OR') {
+                throw new Error('The query builder cannot represent an OR group within an AND filter.');
+              }
+              if (j > 0) {
+                setCondition('AND');
+              }
+              const range = getDashboardRange(operand, operands[j + 1]);
+              if (range) {
+                addRange(range);
+                j++;
+              } else {
+                visitor.expr(operand);
+              }
+            }
+          } else if (e.op === 'OR') {
+            visitor.expr(e.left);
+            setCondition('OR');
+            visitor.expr(e.right);
+          } else {
+            if (e.right.type === 'ref' && dateComparisonOperators.has(e.op)) {
+              const macro = e.right.name.toLowerCase();
+              const value =
+                macro === '$__fromtime' ? 'GRAFANA_START_TIME' : macro === '$__totime' ? 'GRAFANA_END_TIME' : undefined;
+              const column = value && getDashboardFilterColumn(e.left);
+              if (column) {
+                filters[i] = {
+                  ...filters[i],
+                  key: column.ref.name,
+                  mapKey: column.mapKey,
+                  operator: e.op as FilterOperator,
+                  type: 'datetime',
+                  value,
+                } as Filter;
+                i++;
+                break;
+              }
+            }
+            if (Object.values(FilterOperator).includes(e.op as FilterOperator)) {
+              filters[i] ??= {} as Filter;
+              filters[i].operator = e.op as FilterOperator;
+            }
+            map.super().expr(e);
+          }
           break;
         case 'ref':
-          ({ i, notFlag } = getRefFilter(e, filters, i, notFlag));
+          i = getRefFilter(e, filters, i);
+          break;
+        case 'arrayIndex':
+          if (e.array.type === 'ref' && e.index.type === 'string' && e.index.value && filters[i] && !filters[i].key) {
+            filters[i].mapKey = e.index.value;
+            visitor.expr(e.array);
+          } else {
+            throw new Error('The query builder cannot represent this Map access.');
+          }
           break;
         case 'string':
           i = getStringFilter(filters, i, e);
           break;
         case 'integer':
-          i = getIntFilter(filters, i, e);
+        case 'numeric':
+          i = getNumericFilter(filters, i, e);
           break;
-        case 'unary':
-          notFlag = getUnaryFilter(e, notFlag, i, filters);
-          map.super().expr(e);
-          break;
+        case 'unary': {
+          if (e.op !== 'NOT') {
+            filters[i] ??= {} as Filter;
+            filters[i].operator = e.op as FilterOperator;
+            map.super().expr(e);
+            break;
+          }
+          const { operand } = e;
+          if (operand.type === 'binary') {
+            if (operand.op === 'AND') {
+              const range = getDashboardRange(operand.left, operand.right);
+              if (range) {
+                addRange(range, true);
+                break;
+              }
+            }
+            const operator = negatedOperators.get(operand.op);
+            if (operator) {
+              filters[i] ??= {} as Filter;
+              filters[i].operator = operator;
+              map.super().expr(operand);
+              break;
+            }
+          }
+          throw new Error('The query builder cannot represent this negated filter.');
+        }
         case 'call':
           i = getCallFilter(e, timeField, filters, i);
           break;
@@ -214,27 +303,88 @@ function getFiltersFromAst(expr: Expr, timeField: string): Filter[] {
     },
   }));
   visitor.expr(expr);
+  for (const filter of filters) {
+    if (filter.mapKey) {
+      // The SQL gives us the value's type, but the editor also needs to know this is a Map.
+      const valueType = mapValueTypes[filter.type] ?? (isDateType(filter.type) ? filter.type : 'String');
+      filter.type = `Map(String, ${valueType})`;
+    }
+  }
   return filters;
 }
 
-function getRefFilter(e: ExprRef, filters: Filter[], i: number, notFlag: boolean): { i: number; notFlag: boolean } {
-  const refName = e.name?.toLowerCase();
-  const isFromTime = refName === '$__fromtime' || refName === '$__fromtime_ms';
-  const isToTime = refName === '$__totime' || refName === '$__totime_ms';
-  if (isFromTime && filters[i].operator === FilterOperator.GreaterThanOrEqual) {
-    if (notFlag) {
-      filters[i].operator = FilterOperator.OutsideGrafanaTimeRange;
-      notFlag = false;
-    } else {
-      filters[i].operator = FilterOperator.WithInGrafanaTimeRange;
-    }
-    filters[i].type = 'datetime';
-    i++;
-    return { i, notFlag };
+const negatedOperators = new Map<string, FilterOperator>([
+  [FilterOperator.Equals, FilterOperator.NotEquals],
+  [FilterOperator.Like, FilterOperator.NotLike],
+  [FilterOperator.ILike, FilterOperator.NotILike],
+]);
+
+const mapValueTypes: Record<string, string> = { int: 'Int64', float: 'Float64', datetime: 'DateTime' };
+
+const dateComparisonOperators = new Set<string>([
+  FilterOperator.Equals,
+  FilterOperator.NotEquals,
+  FilterOperator.LessThan,
+  FilterOperator.LessThanOrEqual,
+  FilterOperator.GreaterThan,
+  FilterOperator.GreaterThanOrEqual,
+]);
+
+function collectConjuncts(expr: Expr, operands: Expr[]) {
+  if (expr.type === 'binary' && expr.op === 'AND') {
+    collectConjuncts(expr.left, operands);
+    collectConjuncts(expr.right, operands);
+  } else {
+    operands.push(expr);
   }
-  if (isToTime) {
-    filters.splice(i, 1);
-    return { i, notFlag };
+}
+
+function getDashboardFilterColumn(expr: Expr): { ref: ExprRef; mapKey?: string } | undefined {
+  if (expr.type === 'ref') {
+    return { ref: expr };
+  }
+  if (expr.type === 'arrayIndex' && expr.array.type === 'ref' && expr.index.type === 'string' && expr.index.value) {
+    return { ref: expr.array, mapKey: expr.index.value };
+  }
+  return undefined;
+}
+
+function getDashboardRange(lower: Expr, upper?: Expr): Pick<Filter, 'key' | 'mapKey' | 'type'> | undefined {
+  if (
+    lower.type !== 'binary' ||
+    lower.op !== '>=' ||
+    lower.right.type !== 'ref' ||
+    upper?.type !== 'binary' ||
+    upper.right.type !== 'ref'
+  ) {
+    return undefined;
+  }
+  const from = lower.right.name.toLowerCase();
+  const to = upper.right.name.toLowerCase();
+  const seconds = from === '$__fromtime' && to === '$__totime' && upper.op === '<=';
+  const milliseconds = from === '$__fromtime_ms' && to === '$__totime_ms' && upper.op === '<';
+  if (!seconds && !milliseconds) {
+    return undefined;
+  }
+  const start = getDashboardFilterColumn(lower.left);
+  const end = getDashboardFilterColumn(upper.left);
+  if (
+    !start ||
+    !end ||
+    start.ref.name !== end.ref.name ||
+    start.ref.table?.name !== end.ref.table?.name ||
+    start.ref.table?.schema !== end.ref.table?.schema ||
+    start.mapKey !== end.mapKey
+  ) {
+    return undefined;
+  }
+  const type = milliseconds ? 'DateTime64(3)' : 'datetime';
+  return start.mapKey ? { key: start.ref.name, mapKey: start.mapKey, type } : { key: start.ref.name, type };
+}
+
+function getRefFilter(e: ExprRef, filters: Filter[], i: number): number {
+  if (/^\$__(?:from|to)time(?:_ms)?$/i.test(e.name)) {
+    throw new Error('The query builder needs matching bounds to represent a dashboard time range.');
   }
   if (!filters[i].key) {
     filters[i].key = e.name;
@@ -244,11 +394,11 @@ function getRefFilter(e: ExprRef, filters: Filter[], i: number, notFlag: boolean
       filters[i].type = 'string';
       i++;
     }
-    return { i, notFlag };
+    return i;
   }
   filters[i] = { ...filters[i], value: [e.name], type: 'string' } as Filter;
   i++;
-  return { i, notFlag };
+  return i;
 }
 
 function getListFilter(filters: Filter[], i: number, e: ExprList): number {
@@ -288,57 +438,32 @@ function getCallFilter(e: ExprCall, timeField: string, filters: Filter[], i: num
   return i;
 }
 
-function getUnaryFilter(e: ExprUnary, notFlag: boolean, i: number, filters: Filter[]): boolean {
-  if (e.op === 'NOT') {
-    return true;
-  }
-  if (i === 0) {
-    filters.unshift({} as Filter);
-  }
-  filters[i].operator = e.op as FilterOperator;
-  return notFlag;
-}
-
 function getStringFilter(filters: Filter[], i: number, e: ExprString): number {
   if (!filters[i].key) {
     filters[i] = { ...filters[i], key: e.value } as Filter;
     return i;
   }
-  const value = [FilterOperator.In, FilterOperator.NotIn].includes(filters[i].operator) ? [e.value] : e.value;
+  const { operator } = filters[i];
+  const isLike = [FilterOperator.Like, FilterOperator.NotLike, FilterOperator.ILike, FilterOperator.NotILike].includes(
+    operator
+  );
+  // The SQL generator adds one wildcard on each side of a LIKE filter's value.
+  const text =
+    isLike && e.value.length >= 2 && e.value.startsWith('%') && e.value.endsWith('%') ? e.value.slice(1, -1) : e.value;
+  const value = [FilterOperator.In, FilterOperator.NotIn].includes(operator) ? [text] : text;
   filters[i] = { ...filters[i], value, type: 'string' } as Filter;
   i++;
   return i;
 }
 
-function getIntFilter(filters: Filter[], i: number, e: ExprInteger): number {
+function getNumericFilter(filters: Filter[], i: number, e: ExprInteger | ExprNumeric): number {
   if (!filters[i].key) {
     filters[i] = { ...filters[i], key: e.value.toString() } as Filter;
     return i;
   }
-  filters[i] = { ...filters[i], value: e.value, type: 'int' } as Filter;
+  filters[i] = { ...filters[i], value: e.value, type: e.type === 'integer' ? 'int' : 'float' } as Filter;
   i++;
   return i;
-}
-
-function getBinaryFilter(e: ExprBinary, filters: Filter[], i: number, notFlag: boolean): boolean {
-  if (e.op === 'AND' || e.op === 'OR') {
-    filters.unshift({
-      condition: e.op,
-    } as Filter);
-  } else if (Object.values(FilterOperator).find((x) => e.op === x)) {
-    if (i === 0) {
-      filters.unshift({} as Filter);
-    } else if (!filters[i]) {
-      filters.push({ condition: 'AND' } as Filter);
-    }
-
-    filters[i].operator = e.op as FilterOperator;
-    if (notFlag && filters[i].operator === FilterOperator.Like) {
-      filters[i].operator = FilterOperator.NotLike;
-      notFlag = false;
-    }
-  }
-  return notFlag;
 }
 
 function selectCallFunc(s: SelectedColumn): [AggregateColumn | string, string | undefined] {

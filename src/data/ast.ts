@@ -1,5 +1,7 @@
 import { parse, Statement, SelectFromStatement, astMapper, ExprRef } from 'pgsql-ast-parser';
 import { FromQueryNode, parseSelect, SelectQueryNode } from 'ch-parser/parser';
+import { Lexer } from 'ch-parser/lexer';
+import { TokenType } from 'ch-parser/types';
 
 interface ReplacePart {
   startIndex: number;
@@ -13,14 +15,26 @@ function getReplacementKey(isVariable: boolean) {
   return prefix + (Math.random() + 1).toString(36).substring(7);
 }
 
+function stripSettingsClause(sql: string): string {
+  if (/\bsettings\b/i.test(sql)) {
+    const lexer = new Lexer(sql);
+    for (let token = lexer.nextToken(); !token.isEnd(); token = lexer.nextToken()) {
+      if (token.matchKeyword('SETTINGS')) {
+        return sql.slice(0, token.begin);
+      }
+    }
+  }
+  return sql;
+}
+
 /**
  * Replaces macro functions and keywords such as $__timeFilter() and "default"
  */
 function replaceMacroFunctions(sql: string): [ReplaceParts, string] {
   const replaceFuncs: ReplaceParts = [];
-  // default is a keyword in this grammar, but it can be used in CH. Match the keywords as whole words so
-  // a name that merely contains one (`is_default`, `user_settings`) is left alone.
-  const keywordRegex = /(\$__|\$|\bdefault\b|\bsettings\b)/gi;
+  // default is a keyword in this grammar, but it can be used in CH. Match the whole word so
+  // a name that merely contains it (`is_default`) is left alone.
+  const keywordRegex = /(\$__|\$|\bdefault\b)/gi;
   let regExpArray: RegExpExecArray | null;
   while ((regExpArray = keywordRegex.exec(sql)) !== null) {
     replaceFuncs.push({ startIndex: regExpArray.index, name: regExpArray[0], replacementName: '' });
@@ -31,11 +45,6 @@ function replaceMacroFunctions(sql: string): [ReplaceParts, string] {
     const si = replaceFuncs[i].startIndex;
     const replacementName = getReplacementKey(false);
     replaceFuncs[i].replacementName = replacementName;
-    // settings do not parse and we do not need information from them so we will remove them
-    if (replaceFuncs[i].name.toLowerCase() === 'settings') {
-      sql = sql.substring(0, si);
-      continue;
-    }
     sql = sql.substring(0, si) + replacementName + sql.substring(si + replaceFuncs[i].name.length);
   }
 
@@ -74,6 +83,61 @@ function replaceMacroVariables(sql: string): [ReplaceParts, string] {
  */
 const MS_BOUND_SUFFIX = /(\$__toTime_ms)\s*\+\s*INTERVAL\s+1\s+MILLISECOND/gi;
 
+const mapKeyEscapes: Record<string, string> = {
+  a: '\x07',
+  b: '\b',
+  e: '\x1b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  v: '\v',
+  '0': '\0',
+  '\\': '\\',
+  "'": "'",
+  '"': '"',
+  '\u0060': '\u0060',
+};
+
+// ClickHouse accepts backslash escapes in Map keys. The PostgreSQL parser needs doubled quotes
+// and interprets backslashes literally in regular string literals.
+function normalizeMapKeyLiterals(sql: string): string {
+  if (!sql.includes('\\')) {
+    return sql;
+  }
+  const lexer = new Lexer(sql);
+  let normalized = '';
+  let end = 0;
+  let afterBracket = false;
+  let key;
+  for (let token = lexer.nextToken(); !token.isEnd(); token = lexer.nextToken()) {
+    if (!token.isSignificant()) {
+      continue;
+    }
+    if (key && token.type === TokenType.ClosingSquareBracket) {
+      const literal = key.text.replace(/(?:\\x[0-9a-fA-F]{2})+|\\([\s\S])/g, (escape, char?: string) => {
+        if (char !== undefined) {
+          const decoded = mapKeyEscapes[char] ?? escape;
+          return decoded.replace(/'/g, "''");
+        }
+        try {
+          return decodeURIComponent(escape.replace(/\\x/g, '%')).replace(/'/g, "''");
+        } catch {
+          throw new Error('The query builder cannot represent a Map key with non-UTF-8 bytes.');
+        }
+      });
+      normalized += sql.slice(end, key.begin) + literal;
+      end = key.end;
+    }
+    key =
+      afterBracket && token.type === TokenType.StringLiteral && token.text.startsWith("'") && token.text.includes('\\')
+        ? token
+        : undefined;
+    afterBracket = token.type === TokenType.OpeningSquareBracket;
+  }
+  return normalized + sql.slice(end);
+}
+
 /**
  * The name at `node` as `sql` spells it. pgsql-ast-parser folds an unquoted name to lower case, as
  * Postgres does, but ClickHouse names are case-sensitive, so `Timestamp` has to stay `Timestamp`.
@@ -94,7 +158,8 @@ function writtenName(sql: string, node: { _location?: { start: number; end: numb
 
 export function sqlToStatement(rawSql: string): Statement {
   const [replaceVars, variableSql] = replaceMacroVariables(rawSql.replace(MS_BOUND_SUFFIX, '$1'));
-  const [replaceFuncs, sql] = replaceMacroFunctions(variableSql);
+  const [replaceFuncs, macroSql] = replaceMacroFunctions(stripSettingsClause(variableSql));
+  const sql = normalizeMapKeyLiterals(macroSql);
   const replaceParts = replaceVars.concat(replaceFuncs);
 
   let ast: Statement;
@@ -138,13 +203,11 @@ export function sqlToStatement(rawSql: string): Statement {
         return map.super().expr(e);
       }
 
-      const rf = replaceParts.find((x) => e.value.startsWith(x.replacementName));
-      if (rf) {
-        const d = e.value.replace(rf.replacementName, rf.name);
-        return { ...e, value: d };
-      }
-
-      return map.super().expr(e);
+      const value = replaceParts.reduce(
+        (literal, part) => literal.replaceAll(part.replacementName, () => part.name),
+        e.value
+      );
+      return { ...e, value };
     },
     call: (c) => {
       // Map the arguments first, so the names inside a macro call keep their case too, as in
